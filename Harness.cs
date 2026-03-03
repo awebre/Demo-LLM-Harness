@@ -85,7 +85,7 @@ static async Task RunAssistantTurnAsync(List<ChatMessage> history, CancellationT
 
     for (var turn = 0; turn < maxTurns; turn++)
     {
-        var result = await RunCopilotCliAsync(FormatChatHistory(history), cancellationToken);
+        var result = await RunCopilotCliAsync(FormatChatHistory(history), echoOutput: false, cancellationToken);
         var output = result.Output.Trim();
 
         if (!string.IsNullOrWhiteSpace(result.Error))
@@ -96,16 +96,65 @@ static async Task RunAssistantTurnAsync(List<ChatMessage> history, CancellationT
 
         if (TryParseToolCall(output, out var toolCall))
         {
+            DisplayToolCall(toolCall);
             var toolResult = await ExecuteToolCallAsync(toolCall, cancellationToken);
             history.Add(new ChatMessage("tool", toolResult));
+            DisplayToolResult(toolResult);
             continue;
         }
 
-        history.Add(new ChatMessage("copilot", output));
+        var displayOutput = StripProtocolLines(output);
+        if (string.IsNullOrWhiteSpace(displayOutput))
+        {
+            continue;
+        }
+
+        history.Add(new ChatMessage("copilot", displayOutput));
+        DisplayAssistantResponse(displayOutput);
         return;
     }
 
     history.Add(new ChatMessage("system", "RESULT id=loop ok=false error=\"Max tool-call turns reached\""));
+}
+
+static void DisplayToolCall(ToolCall call)
+{
+    var renderedArgs = string.Join(
+        ", ",
+        call.Args
+            .Where(kv => !kv.Key.Equals("id", StringComparison.OrdinalIgnoreCase))
+            .Select(kv => $"{kv.Key}={kv.Value}"));
+
+    if (string.IsNullOrWhiteSpace(renderedArgs))
+    {
+        AnsiConsole.MarkupLine($"[blue]Tool call:[/] {call.Name}");
+        return;
+    }
+
+    AnsiConsole.MarkupLine($"[blue]Tool call:[/] {call.Name} ({renderedArgs})");
+}
+
+static void DisplayToolResult(string toolResult)
+{
+    if (TryParseToolResult(toolResult, out var ok, out var id, out var details))
+    {
+        var statusColor = ok ? "green" : "red";
+        AnsiConsole.MarkupLine($"[{statusColor}]Tool result:[/] id={id}, ok={ok.ToString().ToLowerInvariant()}");
+        if (!string.IsNullOrWhiteSpace(details))
+        {
+            AnsiConsole.WriteLine(details);
+        }
+        return;
+    }
+
+    AnsiConsole.MarkupLine("[yellow]Tool result (raw):[/]");
+    AnsiConsole.WriteLine(toolResult);
+}
+
+static void DisplayAssistantResponse(string output)
+{
+    AnsiConsole.MarkupLine("[green]Assistant:[/]");
+    AnsiConsole.WriteLine(output);
 }
 
 static string FormatChatHistory(List<ChatMessage> history)
@@ -117,6 +166,7 @@ static string FormatChatHistory(List<ChatMessage> history)
     sb.AppendLine("  CALL <tool-name> id=<token> <arg>=<value> <arg>=<value>");
     sb.AppendLine("- Strings must be double-quoted. Numbers and booleans are unquoted.");
     sb.AppendLine("- After receiving a [tool] RESULT message, continue and provide the final answer.");
+    sb.AppendLine("- Never include CALL/RESULT/[tool] protocol text in a final user-facing answer.");
     sb.AppendLine("Available tools:");
     sb.AppendLine("- wikipedia.search query=\"<text>\" limit=<int>");
     sb.AppendLine("- wikipedia.page title=\"<text>\" OR pageId=<int>");
@@ -133,13 +183,7 @@ static string FormatChatHistory(List<ChatMessage> history)
 static bool TryParseToolCall(string output, out ToolCall toolCall)
 {
     toolCall = new ToolCall(string.Empty, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
-    var line = output.Trim();
-    if (!line.StartsWith("CALL ", StringComparison.Ordinal))
-    {
-        return false;
-    }
-
-    var match = Regex.Match(line, "^CALL\\s+(?<name>[A-Za-z0-9_.-]+)(?<args>.*)$");
+    var match = Regex.Match(output, "(?m)^\\s*CALL\\s+(?<name>[A-Za-z0-9_.-]+)(?<args>.*)$");
     if (!match.Success)
     {
         return false;
@@ -170,7 +214,45 @@ static bool TryParseToolCall(string output, out ToolCall toolCall)
     }
 
     toolCall = new ToolCall(name, args);
-    Console.WriteLine($"[blue]Parsed tool call:[/] {name} with args: {string.Join(", ", args.Select(kv => $"{kv.Key}={kv.Value}"))}");
+    return true;
+}
+
+static string StripProtocolLines(string output)
+{
+    var lines = output
+        .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+        .Where(line => !Regex.IsMatch(line, "^\\s*(CALL\\s+|RESULT\\s+|\\[tool\\]:)", RegexOptions.IgnoreCase))
+        .ToList();
+
+    return string.Join(Environment.NewLine, lines).Trim();
+}
+
+static bool TryParseToolResult(string output, out bool ok, out string id, out string details)
+{
+    ok = false;
+    id = string.Empty;
+    details = string.Empty;
+
+    var line = output.Trim();
+    var match = Regex.Match(line, "^RESULT\\s+id=(?<id>\\S+)\\s+ok=(?<ok>true|false)\\s*(?<tail>.*)$", RegexOptions.IgnoreCase);
+    if (!match.Success)
+    {
+        return false;
+    }
+
+    id = match.Groups["id"].Value;
+    ok = bool.TryParse(match.Groups["ok"].Value, out var parsedOk) && parsedOk;
+
+    var tail = match.Groups["tail"].Value.Trim();
+    if (tail.StartsWith("error=\"", StringComparison.OrdinalIgnoreCase) && tail.EndsWith("\"", StringComparison.Ordinal) && tail.Length >= 8)
+    {
+        details = tail[7..^1];
+    }
+    else if (tail.StartsWith("data=", StringComparison.OrdinalIgnoreCase))
+    {
+        details = "Data received";
+    }
+
     return true;
 }
 
@@ -231,17 +313,22 @@ static async Task<string> ExecuteWikipediaPageToolAsync(ToolCall call, string id
     return $"RESULT id={id} ok=false error=\"Provide either pageId or title\"";
 }
 
-static async Task<ProcessResult> RunCopilotCliAsync(string prompt, CancellationToken cancellationToken = default)
+static async Task<ProcessResult> RunCopilotCliAsync(string prompt, bool echoOutput, CancellationToken cancellationToken = default)
 {
     var psi = new ProcessStartInfo
     {
         FileName = "copilot",
-        Arguments = $"-p \"{prompt.Replace("\"", "\\\"")}\" -s --stream on",
         RedirectStandardOutput = true,
         RedirectStandardError = true,
         UseShellExecute = false,
         CreateNoWindow = true
     };
+
+    psi.ArgumentList.Add("-p");
+    psi.ArgumentList.Add(prompt);
+    psi.ArgumentList.Add("-s");
+    psi.ArgumentList.Add("--stream");
+    psi.ArgumentList.Add("on");
 
     using var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
     if(!process.Start())
@@ -249,12 +336,12 @@ static async Task<ProcessResult> RunCopilotCliAsync(string prompt, CancellationT
         throw new InvalidOperationException("Failed to start Copilot CLI process.");
     }
 
-    var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-
     var stdout = new StringBuilder();
     var stderr = new StringBuilder();
-    var stdoutTask = StreamCharsAsync(process.StandardOutput.BaseStream, Console.Out, stdout, cancellationToken);
-    var stderrTask = StreamCharsAsync(process.StandardError.BaseStream, Console.Error, stderr, cancellationToken);
+    var stdoutWriter = echoOutput ? Console.Out : TextWriter.Null;
+    var stderrWriter = echoOutput ? Console.Error : TextWriter.Null;
+    var stdoutTask = StreamCharsAsync(process.StandardOutput.BaseStream, stdoutWriter, stdout, cancellationToken);
+    var stderrTask = StreamCharsAsync(process.StandardError.BaseStream, stderrWriter, stderr, cancellationToken);
 
     await Task.WhenAll(stdoutTask, stderrTask, process.WaitForExitAsync(cancellationToken));
     return new ProcessResult(process.ExitCode, stdout.ToString(), stderr.ToString());
@@ -309,7 +396,7 @@ static async Task<WikipediaSearchResult> WikipediaSearchAsync(
     var url =
         $"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={encodedQuery}&format=json&srlimit={limit}&utf8=1";
 
-    using var http = new HttpClient();
+    using var http = CreateWikipediaHttpClient();
     using var response = await http.GetAsync(url, cancellationToken);
     response.EnsureSuccessStatusCode();
 
@@ -359,7 +446,7 @@ static async Task<WikipediaPageContentResult> WikipediaGetPageContentByPageIdAsy
     var url =
         $"https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1&format=json&pageids={pageId}";
 
-    using var http = new HttpClient();
+    using var http = CreateWikipediaHttpClient();
     using var response = await http.GetAsync(url, cancellationToken);
     response.EnsureSuccessStatusCode();
 
@@ -398,7 +485,7 @@ static async Task<WikipediaPageContentResult> WikipediaGetPageContentByTitleAsyn
     var url =
         $"https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1&format=json&titles={encodedTitle}";
 
-    using var http = new HttpClient();
+    using var http = CreateWikipediaHttpClient();
     using var response = await http.GetAsync(url, cancellationToken);
     response.EnsureSuccessStatusCode();
 
@@ -444,6 +531,13 @@ static string CleanWikipediaSnippet(string snippet)
 {
     var withoutHtml = Regex.Replace(snippet, "<.*?>", string.Empty);
     return WebUtility.HtmlDecode(withoutHtml).Trim();
+}
+
+static HttpClient CreateWikipediaHttpClient()
+{
+    var http = new HttpClient();
+    http.DefaultRequestHeaders.UserAgent.ParseAdd("Demo-LLM-Harness/1.0 (+https://github.com/awebre/Demo-LLM-Harness)");
+    return http;
 }
 
 static string ToJsonSearchResult(WikipediaSearchResult result)
